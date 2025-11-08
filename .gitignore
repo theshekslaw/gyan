@@ -205,3 +205,31 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+
+Notebook/
+Storage/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Poetry
+# Keep poetry.lock committed for applications to ensure reproducible installs.
+# If you use in-project virtualenvs, the .venv directory is already ignored above.
+
+# Environment files
+.env.*
+.env.local
+.env.development
+.env.production
+.env.test
+.python-version
+
+# Conda (Miniconda/Mamba)
+.conda/
+.conda-build/
+.mamba/
