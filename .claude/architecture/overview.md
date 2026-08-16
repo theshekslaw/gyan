@@ -2,49 +2,59 @@
 
 ## Purpose
 
-**Research paper backend.** A thin domain adapter that turns raw academic papers into structured knowledge inside `shek_brain`, using `model_engine` for all LLM work. Owns exactly two things:
+**Research paper scheduler + arXiv fetcher.** Deliberately minimal: gyan does not extract, embed, or store anything itself. It only:
 
-1. **Domain schema for papers** — Pydantic models + JSON-Schema, registered with brain on startup.
-2. **The pipeline** — arXiv fetch → extract → LLM enrich → brain ingest.
+1. **Schedules** — when to look for new papers (cron, arXiv topic feeds).
+2. **Fetches** — arXiv metadata + PDF bytes.
+3. **Registers the paper JSON-Schema** with brain on startup (idempotent).
+4. **Calls `brain.ingest` via MCP** with `{kind: "paper", mime: "application/pdf", content: <pdf_bytes>, metadata: {...}}`.
 
-Everything else (storage, embeddings, model routing, graph traversal) belongs upstream.
+**Brain does everything else** — PDF extraction (PyMuPDF/pdfplumber), chunking, LLM enrichment (via model_engine), graph edges, SurrealDB + MinIO writes. Gyan doesn't own any of that.
 
 ## Non-purposes
 
-- Not a knowledge store. `shek_brain` owns SurrealDB and MinIO.
-- Not an LLM client library. `model_engine` owns Ollama / provider swapping.
-- Not a general research tool — arXiv first; add sources one at a time.
-- Not a UI. `shek_brain_ui` reads what gyan writes.
+- **Not an extractor.** No PyMuPDF, no pdfplumber, no HTML parsing in this repo. Brain owns extraction.
+- **Not a knowledge store.** `shek_brain` owns SurrealDB and MinIO.
+- **Not an LLM client library.** `model_engine` owns Ollama / provider swapping. Gyan never calls model_engine directly — brain does that during ingest.
+- **Not a general research tool** — arXiv first; add sources one at a time.
+- **Not a UI.** `shek_brain_ui` reads what brain stores.
 
 ## Position in the stack
 
 ```
                     ┌──────────────────┐
-                    │      gyan        │  ← this repo (research paper backend)
-                    │  arXiv fetch,    │
-                    │  paper schema,   │
-                    │  pipeline        │
-                    └────┬─────────┬───┘
-                MCP call │         │ MCP call
-                         ▼         ▼
-              ┌──────────────┐  ┌──────────────┐
-              │ model_engine │  │  shek_brain  │
-              │  chat        │  │  ingest      │
-              │  summarize   │  │  search      │
-              │  mindmap     │  │  register_   │
-              │  embed       │  │    schema    │
-              └──────┬───────┘  └──────┬───────┘
-                     ▼                 ▼
-                   Ollama       SurrealDB + MinIO
+                    │      gyan        │  ← scheduler + arXiv fetcher only
+                    │  cron scheduler  │
+                    │  arXiv API       │
+                    │  paper schema    │
+                    └────────┬─────────┘
+                             │ MCP: brain.ingest(kind=paper,
+                             │      mime=application/pdf, content=<bytes>)
+                             ▼
+                    ┌──────────────────────────────────┐
+                    │           shek_brain             │
+                    │  extract (PyMuPDF, pdfplumber)   │
+                    │  chunk + embed (via model_engine)│
+                    │  register schema + graph edges   │
+                    │  persist to SurrealDB + MinIO    │
+                    └──────────────┬───────────────────┘
+                                   │ HTTP: /task/{embed,summarize_paper,mindmap}
+                                   ▼
+                        ┌─────────────────────┐
+                        │    model_engine     │
+                        │  Ollama task router │
+                        └─────────────────────┘
 ```
+
+Gyan never calls model_engine directly. Brain does that during ingest.
 
 ## Key design decisions
 
-1. **Domain owns its schema.** On startup, gyan calls `brain.register_schema("paper", <JSON-Schema>)`. If the schema evolves, gyan bumps its own version and re-registers. Brain doesn't know what a paper looks like — it's just a registered kind.
-2. **Graph relationships also owned here.** Gyan declares its edges (`CITES`, `MENTIONS`, `AUTHORED`, `HAS_FIGURE`) and how to derive them. Ingest sends nodes + edges to brain; brain persists them.
-3. **All external calls via a single client abstraction.** Both `model_engine` and `brain` are speakable via MCP (primary) or HTTP (fallback). One client class per service, transport pluggable.
-4. **Temporal workflows** for anything longer than a single request. Daily crawl, on-demand paper submission, back-fill of concepts across old papers. Temporal is the durable driver.
-5. **Extraction is deterministic-first, LLM-second.** PyMuPDF + pdfplumber pull text/figures/tables/refs without model calls. LLM comes in for summary + mindmap + entity linking only.
+1. **Gyan owns the paper schema.** On startup it calls `brain.register_schema("paper", <JSON-Schema>)`. If the schema evolves, gyan bumps its own version and re-registers. Brain doesn't know what a paper looks like — it's just a registered kind.
+2. **Gyan declares expected graph edges** (`CITES`, `MENTIONS`, `AUTHORED`) as metadata sent alongside ingest, so brain knows how to structure edges even though it's kind-agnostic.
+3. **Brain does extraction — not gyan.** Gyan ships raw PDF bytes over MCP. Brain has the extraction pipeline (PyMuPDF + pdfplumber) and does the whole ingest atomically. Consequence: brain M4 (PDF ingest) is on the critical path for gyan v0.1.
+4. **Scheduler is the primary contribution.** Cron + Temporal workflows for daily arXiv crawl. On-demand endpoint for ad-hoc paper submission.
+5. **All external calls via MCP** (with an HTTP fallback in the client for tests / disaster). One client class per upstream service.
 6. **Source adapters are pluggable.** `src/gyan/sources/arxiv.py` today. When adding `openreview.py`, no other file changes.
 
 ## Module map (target)
@@ -53,31 +63,28 @@ Everything else (storage, embeddings, model routing, graph traversal) belongs up
 src/gyan/
 ├─ __init__.py
 ├─ main.py                       # Temporal worker + FastAPI (on-demand endpoints)
-├─ settings.py                    # BaseServiceSettings + endpoints for engine + brain
+├─ settings.py                    # BaseServiceSettings + endpoints for brain (MCP)
 ├─ domain/
-│  ├─ paper.py                    # Pydantic Paper, PaperSummary, Author, Figure, Table
-│  ├─ graph.py                    # edge kinds + derivation rules
+│  ├─ paper.py                    # Pydantic Paper (just the metadata gyan sees)
+│  ├─ graph.py                    # declared edge types (CITES, AUTHORED, MENTIONS)
 │  └─ schema.py                   # JSON-Schema exported for brain.register_schema
 ├─ sources/
-│  ├─ base.py                     # PaperSource Protocol
-│  └─ arxiv.py                    # feed + fetch
-├─ extract/
-│  ├─ pdf.py                      # PyMuPDF + pdfplumber
-│  └─ text.py                     # HTML/plain-text fallback
+│  ├─ base.py                     # PaperSource Protocol (find_new, fetch_pdf)
+│  └─ arxiv.py                    # feed reader + PDF downloader
 ├─ clients/
-│  ├─ model_engine.py             # MCP + HTTP (thin wrapper — reuses shek_common_utility)
-│  └─ brain.py                    # MCP + HTTP
-├─ pipeline/
-│  ├─ ingest.py                   # extract → enrich → send to brain
-│  └─ enrich.py                   # calls model_engine (summarize, mindmap, embed)
+│  └─ brain.py                    # MCP client (register_schema, ingest, get) + HTTP fallback
+├─ scheduler/
+│  ├─ cron.py                     # topic-driven cron config
+│  └─ dedupe.py                   # "already sent to brain?" check
 ├─ workflows/
-│  ├─ daily_digest.py             # Temporal workflow: cron-triggered
+│  ├─ daily_crawl.py              # Temporal workflow: run each morning
 │  └─ on_demand.py                # Temporal workflow: user submits an arXiv id
 ├─ api/
 │  ├─ routes.py                   # /health, POST /papers, GET /papers/{id}/status
 │  └─ deps.py
-└─ mcp/                            # (optional) expose gyan's own tools over MCP if useful
 ```
+
+Deliberately no `extract/` or `enrich/` here.
 
 ## Public surfaces
 
@@ -93,37 +100,33 @@ src/gyan/
 - `DailyDigestWorkflow` — cron 07:00 IST. Fetch new papers matching your topics → for each: `OnDemandPaperWorkflow`.
 - `OnDemandPaperWorkflow(arxiv_id)` — fetch → extract → enrich → ingest to brain.
 
-## Paper schema (canonical, owned here)
+## Paper schema — what gyan sends to brain
 
-The exact JSON-Schema lives in `src/gyan/domain/schema.py`. Illustrative shape:
+Illustrative — actual definition in `src/gyan/domain/schema.py`. This is the *input* metadata gyan supplies; brain extends it with sections, figures, tables, embeddings, mindmap as part of ingestion.
 
 ```python
 class Paper(BaseModel):
-    arxiv_id: str
+    arxiv_id: str                    # canonical id: e.g. "1706.03762"
+    version: str                     # arXiv version tag: e.g. "v5"
     title: str
-    authors: list[Author]
-    year: int
+    authors: list[str]
+    published: date
     abstract: str
-    sections: list[Section]
-    figures: list[Figure]
-    tables: list[Table]
-    references: list[Reference]
-    summary: PaperSummary            # from model_engine.summarize_paper
-    mindmap_mermaid: str             # from model_engine.mindmap
-    embeddings: dict[str, list[float]]   # per-chunk keys
-    minio_blobs: dict[str, str]      # keys: source_pdf, figures, tables
+    pdf_url: str                     # arXiv PDF URL for provenance
+    topics: list[str]                # arXiv categories: cs.CL, cs.LG, ...
 ```
 
-Graph edges declared alongside:
+Graph edges gyan declares (brain will resolve targets and create nodes as needed):
 
 ```python
 EDGE_TYPES = [
     ("Paper", "CITES", "Paper"),
     ("Paper", "MENTIONS", "Concept"),
     ("Author", "AUTHORED", "Paper"),
-    ("Paper", "HAS_FIGURE", "Figure"),
 ]
 ```
+
+Everything below this schema (sections, figures, chunks, embeddings, summary, mindmap) is produced *by brain during ingest*. Gyan doesn't read them back typically — the frontend does.
 
 ## Not-yet-decided
 
